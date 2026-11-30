@@ -245,20 +245,27 @@ public class CustomersController : ControllerBase
     }
 
     // Chỉ cho xóa khách chưa phát sinh dữ liệu nghiệp vụ cần giữ lịch sử.
-    // CustomerAccounts/CustomerRefreshTokens không map EF và là dữ liệu xác thực,
-    // vì vậy với khách test chưa có giao dịch có thể dọn các bản ghi này trước khi
-    // xóa Customers. Không dùng ON DELETE CASCADE cho dữ liệu nghiệp vụ để tránh
-    // làm mất lịch sử Order/Reservation/điểm/đánh giá.
+    // Dữ liệu xác thực web (CustomerAccounts/CustomerRefreshTokens) và Notification
+    // là dữ liệu phụ nên được dọn cùng khách test. Toàn bộ thao tác xóa chạy trong
+    // một transaction và một SQL batch để bảo đảm CustomerAccounts luôn bị xóa
+    // trước Customers, tránh FK_CustomerAccounts_Customers chặn lệnh DELETE.
     [HttpDelete("{id}")]
     [Authorize(Roles = "QuanLy,ThuNgan")]
     public async Task<IActionResult> Delete(int id)
     {
-        var customer = await _db.Customers.FindAsync(id);
-        if (customer is null)
+        var customerExists = await _db.Customers
+            .AsNoTracking()
+            .AnyAsync(customer => customer.CustomerId == id);
+
+        if (!customerExists)
             return NotFound(new { message = "Không tìm thấy khách hàng." });
 
-        var hasOrders = await _db.Orders.AnyAsync(o => o.CustomerId == id);
-        var hasLoyaltyHistory = await _db.LoyaltyPointHistories.AnyAsync(h => h.CustomerId == id);
+        var hasOrders = await _db.Orders
+            .AsNoTracking()
+            .AnyAsync(order => order.CustomerId == id);
+        var hasLoyaltyHistory = await _db.LoyaltyPointHistories
+            .AsNoTracking()
+            .AnyAsync(history => history.CustomerId == id);
 
         var reservationCount = await _db.Database.SqlQuery<int>($"""
             SELECT COUNT(1) AS Value
@@ -300,30 +307,47 @@ public class CustomersController : ControllerBase
             });
         }
 
-        await using var transaction = await _db.Database.BeginTransactionAsync();
+        await using var transaction =
+            await _db.Database.BeginTransactionAsync();
+
         try
         {
-            // Xóa token trước vì CustomerRefreshTokens tham chiếu trực tiếp Customers.
+            // Chạy cùng một SQL batch để thứ tự xóa không thể bị thay đổi bởi
+            // EF tracking/SaveChanges: token -> notification -> account -> customer.
             await _db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM dbo.CustomerRefreshTokens
-                WHERE CustomerId = {id}
+                IF OBJECT_ID(N'dbo.CustomerRefreshTokens', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.CustomerRefreshTokens
+                    WHERE CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.Notifications', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.Notifications
+                    WHERE CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.CustomerAccounts', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.CustomerAccounts
+                    WHERE CustomerId = {id};
+
+                    IF EXISTS (
+                        SELECT 1
+                        FROM dbo.CustomerAccounts
+                        WHERE CustomerId = {id}
+                    )
+                    BEGIN
+                        THROW 51020,
+                            'Không thể dọn tài khoản web của khách hàng trước khi xóa.',
+                            1;
+                    END;
+                END;
+
+                DELETE FROM dbo.Customers
+                WHERE CustomerId = {id};
                 """);
 
-            // Notification là dữ liệu phụ theo khách, không phải lịch sử giao dịch.
-            await _db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM dbo.Notifications
-                WHERE CustomerId = {id}
-                """);
-
-            // Tài khoản web phải được xóa trước Customers vì FK_CustomerAccounts_Customers
-            // không cấu hình ON DELETE CASCADE.
-            await _db.Database.ExecuteSqlInterpolatedAsync($"""
-                DELETE FROM dbo.CustomerAccounts
-                WHERE CustomerId = {id}
-                """);
-
-            _db.Customers.Remove(customer);
-            await _db.SaveChangesAsync();
             await transaction.CommitAsync();
 
             return Ok(new
