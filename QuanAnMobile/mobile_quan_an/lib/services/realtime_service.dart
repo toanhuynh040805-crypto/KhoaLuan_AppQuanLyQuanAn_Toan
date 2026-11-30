@@ -200,8 +200,14 @@ class RealtimeService {
     _roleKey = roleKey;
     _departmentName = normalizedDepartment;
 
+    // SignalR cung phai ton trong cung rang buoc Wi-Fi/LAN nhu REST API.
+    // accessTokenFactory duoc SignalR goi khi tao/tao lai ket noi, nen neu
+    // thiet bi da chuyen sang 4G/5G hoac Wi-Fi khac thi reconnect se bi chan.
     final HttpConnectionOptions httpOptions = HttpConnectionOptions(
-      accessTokenFactory: () async => _apiClient.accessToken ?? '',
+      accessTokenFactory: () async {
+        await _apiClient.ensureNetworkAccess();
+        return _apiClient.accessToken ?? '';
+      },
     );
 
     final HubConnection connection = HubConnectionBuilder()
@@ -349,6 +355,7 @@ class RealtimeService {
 
     _connection = connection;
 
+    await _apiClient.ensureNetworkAccess();
     await connection.start();
 
     await _joinGroups(
