@@ -10,6 +10,7 @@ import '../../services/api_client.dart';
 import '../../services/app_services.dart';
 import '../../services/mobile_access_policy.dart';
 import '../../services/api_config.dart';
+import '../../services/server_connection_service.dart';
 import '../server/server_setup_screen.dart';
 
 class LoginScreen extends StatefulWidget {
@@ -24,6 +25,9 @@ class _LoginScreenState extends State<LoginScreen> {
 
   final AuthService _authService =
     AppServices.authService;
+
+  static const ServerConnectionService _serverConnectionService =
+      ServerConnectionService();
 
   final TextEditingController employeeController =
       TextEditingController();
@@ -58,6 +62,25 @@ class _LoginScreenState extends State<LoginScreen> {
     }
 
     if (_isLoggingIn) return;
+
+    final ServerTarget currentServer = ServerTarget(
+      host: ApiConfig.serverHost,
+      port: ApiConfig.serverPort,
+    );
+    final bool sameWifi = await _serverConnectionService
+        .isOnSameWifiNetwork(currentServer);
+
+    if (!mounted) return;
+
+    if (!sameWifi) {
+      TopMessage.show(
+        context,
+        message:
+            'Điện thoại phải kết nối đúng Wi-Fi/LAN với máy chạy Backend trước khi đăng nhập.',
+        type: TopMessageType.warning,
+      );
+      return;
+    }
 
     setState(() {
       _isLoggingIn = true;
