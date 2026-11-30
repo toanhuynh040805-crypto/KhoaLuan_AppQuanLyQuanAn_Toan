@@ -206,7 +206,8 @@ public class TablesController : ControllerBase
                       ) > 1
                     ORDER BY ot.OrderTableId DESC
                 ) lk
-                WHERE (@AreaId IS NULL OR t.AreaId = @AreaId)
+                WHERE t.IsActive = 1
+                  AND (@AreaId IS NULL OR t.AreaId = @AreaId)
                 ORDER BY t.TableId;
                 """;
 
@@ -305,6 +306,7 @@ public class TablesController : ControllerBase
             // về EF Core thay vì trả 500 cho Web/Mobile/WinForms.
             var fallbackTables = await _db.Tables
                 .AsNoTracking()
+                .Where(table => table.IsActive)
                 .Include(table => table.Area)
                 .OrderBy(table => table.Area != null ? table.Area.AreaName : "")
                 .ThenBy(table => table.TableName)
@@ -777,6 +779,7 @@ public class TablesController : ControllerBase
         var tableQuery = _db.Tables
             .Include(t => t.Area)
             .AsNoTracking()
+            .Where(t => t.IsActive)
             .AsQueryable();
 
         if (areaId.HasValue && areaId.Value > 0)
@@ -889,6 +892,7 @@ public class TablesController : ControllerBase
         var duplicate = await _db.Tables
             .AsNoTracking()
             .AnyAsync(t =>
+                t.IsActive &&
                 t.AreaId == request.AreaId &&
                 t.TableName.Trim() == tableName);
 
@@ -903,7 +907,8 @@ public class TablesController : ControllerBase
             TableName = tableName,
             Capacity = request.Capacity,
             AreaId = request.AreaId,
-            Status = TableStatus.Trong
+            Status = TableStatus.Trong,
+            IsActive = true
         };
         _db.Tables.Add(table);
         await _db.SaveChangesAsync();
@@ -915,7 +920,7 @@ public class TablesController : ControllerBase
     public async Task<IActionResult> Update(int id, [FromBody] TableRequest request)
     {
         var table = await _db.Tables.FindAsync(id);
-        if (table is null) return NotFound();
+        if (table is null || !table.IsActive) return NotFound();
 
         var tableName = request.TableName?.Trim() ?? "";
         if (tableName.Length == 0)
@@ -930,6 +935,7 @@ public class TablesController : ControllerBase
         var duplicate = await _db.Tables
             .AsNoTracking()
             .AnyAsync(t =>
+                t.IsActive &&
                 t.TableId != id &&
                 t.AreaId == request.AreaId &&
                 t.TableName.Trim() == tableName);
@@ -952,7 +958,7 @@ public class TablesController : ControllerBase
     public async Task<IActionResult> UpdateStatus(int id, [FromBody] TableStatus status)
     {
         var table = await _db.Tables.FindAsync(id);
-        if (table is null) return NotFound();
+        if (table is null || !table.IsActive) return NotFound();
 
         table.Status = status;
         await _db.SaveChangesAsync();
@@ -972,12 +978,92 @@ public class TablesController : ControllerBase
     public async Task<IActionResult> Delete(int id)
     {
         var table = await _db.Tables.FindAsync(id);
-        if (table is null) return NotFound();
+        if (table is null)
+            return NotFound(new { message = "Bàn không tồn tại" });
+
+        // Xóa bàn theo kiểu soft-delete để lịch sử Order/Reservation/Hóa đơn
+        // vẫn giữ được khóa ngoại và tên bàn cũ để tra cứu.
+        if (!table.IsActive)
+            return NoContent();
+
         if (table.Status != TableStatus.Trong)
             return BadRequest(new { message = "Chỉ có thể xóa bàn đang trống" });
 
-        _db.Tables.Remove(table);
+        var hasActiveReservation = await _db.Reservations
+            .AsNoTracking()
+            .AnyAsync(reservation =>
+                reservation.TableId == id &&
+                (
+                    reservation.Status == ReservationStatus.ChoXacNhan ||
+                    reservation.Status == ReservationStatus.DaXacNhan ||
+                    reservation.Status == ReservationStatus.DaNhanBan
+                ));
+
+        if (hasActiveReservation)
+        {
+            return BadRequest(new
+            {
+                message =
+                    "Bàn đang có yêu cầu/đặt bàn còn hiệu lực. " +
+                    "Hãy hủy hoặc hoàn tất lượt đặt bàn trước khi xóa."
+            });
+        }
+
+        var hasOpenOrder = await _db.Orders
+            .AsNoTracking()
+            .AnyAsync(order =>
+                order.TableId == id &&
+                order.Status == OrderStatus.DangMo);
+
+        // Bàn ghép có thể không nằm ở Orders.TableId mà nằm trong OrderTables.
+        // DB cũ thiếu OrderTables thì bỏ qua nhánh này và vẫn dùng kiểm tra trực tiếp ở trên.
+        if (!hasOpenOrder)
+        {
+            try
+            {
+                hasOpenOrder = await _db.Database.SqlQuery<int>($"""
+                    SELECT CAST(
+                        CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM dbo.OrderTables ot
+                            INNER JOIN dbo.Orders o
+                                ON o.OrderId = ot.OrderId
+                            WHERE ot.TableId = {id}
+                              AND o.Status = N'DangMo'
+                        )
+                        THEN 1 ELSE 0 END
+                    AS int) AS [Value];
+                    """).SingleAsync() == 1;
+            }
+            catch (DbException)
+            {
+                // Tương thích database cũ chưa có OrderTables.
+            }
+        }
+
+        if (hasOpenOrder)
+        {
+            return BadRequest(new
+            {
+                message =
+                    "Bàn vẫn còn Order đang mở hoặc đang ghép với Order khác. " +
+                    "Hãy hoàn tất/hủy Order trước khi xóa bàn."
+            });
+        }
+
+        table.IsActive = false;
+        table.Status = TableStatus.Trong;
         await _db.SaveChangesAsync();
+
+        // Các client đang mở sơ đồ sẽ tải lại danh sách và bàn vừa xóa sẽ biến mất.
+        await _hub.Clients.All.SendAsync("TableStatusUpdated", new
+        {
+            TableId = table.TableId,
+            table.TableName,
+            Status = table.Status,
+            IsActive = false
+        });
+
         return NoContent();
     }
 }
