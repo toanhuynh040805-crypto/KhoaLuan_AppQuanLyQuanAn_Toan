@@ -29,6 +29,14 @@ public class WinFormsCompatibilitySchemaService
 
         // Phase 1: add/alter columns only.
         await _db.Database.ExecuteSqlRawAsync("""
+            IF OBJECT_ID(N'dbo.DiningTables', N'U') IS NOT NULL
+               AND COL_LENGTH(N'dbo.DiningTables', N'IsActive') IS NULL
+            BEGIN
+                ALTER TABLE dbo.DiningTables
+                    ADD IsActive BIT NOT NULL
+                        CONSTRAINT DF_DiningTables_IsActive DEFAULT(1) WITH VALUES;
+            END;
+
             IF COL_LENGTH(N'dbo.OrderItems', N'CancelReason') IS NULL
                 ALTER TABLE dbo.OrderItems ADD CancelReason NVARCHAR(255) NULL;
 
