@@ -93,7 +93,7 @@ public sealed class TableStateService
     {
         var table = await _db.Tables
             .AsNoTracking()
-            .Where(item => item.TableId == tableId)
+            .Where(item => item.TableId == tableId && item.IsActive)
             .Select(item => new
             {
                 item.AreaId,
@@ -109,6 +109,7 @@ public sealed class TableStateService
         var ids = await _db.Tables
             .AsNoTracking()
             .Where(item =>
+                item.IsActive &&
                 item.AreaId == table.AreaId &&
                 item.TableName.Trim().ToUpper() == normalizedName)
             .Select(item => item.TableId)
