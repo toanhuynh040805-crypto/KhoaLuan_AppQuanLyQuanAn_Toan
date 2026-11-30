@@ -246,9 +246,10 @@ public class CustomersController : ControllerBase
 
     // Chỉ cho xóa khách chưa phát sinh dữ liệu nghiệp vụ cần giữ lịch sử.
     // Dữ liệu xác thực web (CustomerAccounts/CustomerRefreshTokens) và Notification
-    // là dữ liệu phụ nên được dọn cùng khách test. Toàn bộ thao tác xóa chạy trong
-    // một transaction và một SQL batch để bảo đảm CustomerAccounts luôn bị xóa
-    // trước Customers, tránh FK_CustomerAccounts_Customers chặn lệnh DELETE.
+    // là dữ liệu phụ nên được dọn cùng khách test. NotificationDeliveryLog phải được
+    // dọn trước Notifications nếu đã từng ghi log gửi thông báo. Toàn bộ thao tác xóa
+    // chạy trong một transaction và một SQL batch, bảo đảm CustomerAccounts luôn bị
+    // xóa trước Customers để FK_CustomerAccounts_Customers không chặn DELETE.
     [HttpDelete("{id}")]
     [Authorize(Roles = "QuanLy,ThuNgan")]
     public async Task<IActionResult> Delete(int id)
@@ -313,12 +314,25 @@ public class CustomersController : ControllerBase
         try
         {
             // Chạy cùng một SQL batch để thứ tự xóa không thể bị thay đổi bởi
-            // EF tracking/SaveChanges: token -> notification -> account -> customer.
+            // EF tracking/SaveChanges:
+            // refresh token -> delivery log -> notification -> web account -> customer.
             await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                SET XACT_ABORT ON;
+
                 IF OBJECT_ID(N'dbo.CustomerRefreshTokens', N'U') IS NOT NULL
                 BEGIN
                     DELETE FROM dbo.CustomerRefreshTokens
                     WHERE CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.NotificationDeliveryLog', N'U') IS NOT NULL
+                   AND OBJECT_ID(N'dbo.Notifications', N'U') IS NOT NULL
+                BEGIN
+                    DELETE deliveryLog
+                    FROM dbo.NotificationDeliveryLog AS deliveryLog
+                    INNER JOIN dbo.Notifications AS notification
+                        ON notification.NotificationId = deliveryLog.NotificationId
+                    WHERE notification.CustomerId = {id};
                 END;
 
                 IF OBJECT_ID(N'dbo.Notifications', N'U') IS NOT NULL
