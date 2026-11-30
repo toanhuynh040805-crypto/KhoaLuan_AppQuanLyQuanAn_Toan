@@ -118,7 +118,28 @@ class ServerConnectionService {
     }
   }
 
+  Future<bool> isOnSameWifiNetwork(ServerTarget target) async {
+    // Android Emulator truy cập máy host qua alias đặc biệt 10.0.2.2.
+    // Trên thiết bị thật, địa chỉ này sẽ không qua bước probe nếu không có Backend.
+    if (target.host == '10.0.2.2') {
+      return true;
+    }
+
+    final String? targetPrefix =
+        _privateIpv4PrefixForHost(target.host);
+    if (targetPrefix == null) {
+      return false;
+    }
+
+    final List<String> wifiPrefixes =
+        await _wifiIpv4Prefixes();
+    return wifiPrefixes.contains(targetPrefix);
+  }
+
   Future<bool> connectTo(ServerTarget target) async {
+    final bool sameWifi = await isOnSameWifiNetwork(target);
+    if (!sameWifi) return false;
+
     final bool reachable = await isReachable(target);
     if (!reachable) return false;
 
@@ -148,6 +169,13 @@ class ServerConnectionService {
         onProgress?.call(
           'Đang thử máy chủ ${target.authority}...',
         );
+
+        final bool sameWifi =
+            await isOnSameWifiNetwork(target);
+        if (!sameWifi) {
+          continue;
+        }
+
         final bool ok = await _probe(
           client,
           target,
@@ -164,7 +192,7 @@ class ServerConnectionService {
       );
 
       final List<String> prefixes =
-          await _privateIpv4Prefixes();
+          await _wifiIpv4Prefixes();
 
       for (final String prefix in prefixes) {
         final ServerTarget? target =
@@ -261,7 +289,41 @@ class ServerConnectionService {
     }
   }
 
-  Future<List<String>> _privateIpv4Prefixes() async {
+  String? _privateIpv4PrefixForHost(String host) {
+    final List<String> parts = host.trim().split('.');
+    if (parts.length != 4) return null;
+
+    final List<int?> parsed =
+        parts.map(int.tryParse).toList();
+    if (parsed.any((int? value) =>
+        value == null || value < 0 || value > 255)) {
+      return null;
+    }
+
+    final int first = parsed[0]!;
+    final int second = parsed[1]!;
+    final bool isPrivate =
+        first == 10 ||
+        (first == 172 && second >= 16 && second <= 31) ||
+        (first == 192 && second == 168);
+
+    if (!isPrivate) return null;
+
+    return '${parsed[0]}.${parsed[1]}.${parsed[2]}';
+  }
+
+  bool _isWifiInterface(NetworkInterface interface) {
+    if (!Platform.isAndroid) {
+      return true;
+    }
+
+    final String name = interface.name.toLowerCase();
+    return name.contains('wlan') ||
+        name.contains('wifi') ||
+        name.contains('wi-fi');
+  }
+
+  Future<List<String>> _wifiIpv4Prefixes() async {
     final Set<String> prefixes = <String>{};
 
     try {
@@ -273,31 +335,25 @@ class ServerConnectionService {
       );
 
       for (final NetworkInterface interface in interfaces) {
+        // Trên Android chỉ dùng interface Wi-Fi. Không lấy IP của 4G/5G
+        // (thường là rmnet/ccmni), nên Mobile không thể dùng mạng di động
+        // để vượt qua điều kiện "cùng Wi-Fi với máy chủ".
+        if (!_isWifiInterface(interface)) {
+          continue;
+        }
+
         for (final InternetAddress address
             in interface.addresses) {
-          final List<String> parts =
-              address.address.split('.');
-          if (parts.length != 4) continue;
-
-          final int? first = int.tryParse(parts[0]);
-          final int? second = int.tryParse(parts[1]);
-          if (first == null || second == null) continue;
-
-          final bool isPrivate =
-              first == 10 ||
-              (first == 172 && second >= 16 && second <= 31) ||
-              (first == 192 && second == 168);
-
-          if (!isPrivate) continue;
-
-          prefixes.add(
-            '${parts[0]}.${parts[1]}.${parts[2]}',
-          );
+          final String? prefix =
+              _privateIpv4PrefixForHost(address.address);
+          if (prefix != null) {
+            prefixes.add(prefix);
+          }
         }
       }
     } catch (_) {
-      // Nếu hệ điều hành không cho đọc interface, người dùng vẫn có thể
-      // nhập IP máy chủ thủ công ở màn cấu hình.
+      // Không đọc được interface => coi như chưa xác nhận cùng Wi-Fi.
+      // Người dùng phải kết nối đúng Wi-Fi rồi thử lại.
     }
 
     return prefixes.toList();
