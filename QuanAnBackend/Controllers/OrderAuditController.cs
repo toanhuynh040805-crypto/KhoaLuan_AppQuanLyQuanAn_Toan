@@ -42,11 +42,12 @@ public sealed class OrderAuditController : ControllerBase
                 .ThenInclude(item => item.CancelledByUser)
             .Include(order => order.Invoices)
                 .ThenInclude(invoice => invoice.RequestedByUser)
+            // Nhật ký theo ngày của bàn: chỉ lấy order được tạo trong đúng ngày
+            // đang xem. Không kéo order của ngày trước sang chỉ vì hóa đơn được
+            // thanh toán vào ngày sau.
             .Where(order =>
-                (order.OrderTime >= day && order.OrderTime < nextDay) ||
-                order.Invoices.Any(invoice =>
-                    invoice.InvoiceDate >= day &&
-                    invoice.InvoiceDate < nextDay))
+                order.OrderTime >= day &&
+                order.OrderTime < nextDay)
             .ToListAsync();
 
         orders = orders
@@ -60,7 +61,10 @@ public sealed class OrderAuditController : ControllerBase
         var allOrdersForDate = orders.ToList();
         var orderIds = orders.Select(order => order.OrderId).ToArray();
         var linkedTables = await LoadLinkedTablesAsync(orderIds);
-        var operations = await LoadTableOperationsAsync(orderIds);
+        var operations = await LoadTableOperationsAsync(
+            orderIds,
+            day,
+            nextDay);
 
         if (tableId.HasValue && tableId.Value > 0)
         {
@@ -129,8 +133,12 @@ public sealed class OrderAuditController : ControllerBase
 
                 foreach (var invoice in order.Invoices)
                 {
-                    if (!invoice.RequestedByUserId.HasValue)
+                    if (invoice.InvoiceDate < day ||
+                        invoice.InvoiceDate >= nextDay ||
+                        !invoice.RequestedByUserId.HasValue)
+                    {
                         continue;
+                    }
 
                     options.Add((
                         invoice.RequestedByUserId.Value,
@@ -154,6 +162,9 @@ public sealed class OrderAuditController : ControllerBase
         var records = orders.Select(order =>
         {
             var invoice = order.Invoices
+                .Where(item =>
+                    item.InvoiceDate >= day &&
+                    item.InvoiceDate < nextDay)
                 .OrderByDescending(item => item.InvoiceDate)
                 .ThenByDescending(item => item.InvoiceId)
                 .FirstOrDefault();
@@ -190,6 +201,9 @@ public sealed class OrderAuditController : ControllerBase
                 .ToList();
 
             var batches = order.OrderItems
+                .Where(item =>
+                    item.CreatedAt >= day &&
+                    item.CreatedAt < nextDay)
                 .OrderBy(item => item.CreatedAt)
                 .ThenBy(item => item.OrderItemId)
                 .GroupBy(item => item.CreatedAt)
@@ -323,7 +337,9 @@ public sealed class OrderAuditController : ControllerBase
     }
 
     private async Task<List<TableOperationRow>> LoadTableOperationsAsync(
-        int[] orderIds)
+        int[] orderIds,
+        DateTime day,
+        DateTime nextDay)
     {
         if (orderIds.Length == 0)
             return new List<TableOperationRow>();
@@ -340,6 +356,16 @@ public sealed class OrderAuditController : ControllerBase
                 command,
                 "AuditOrderId",
                 orderIds);
+
+            var dayParameter = command.CreateParameter();
+            dayParameter.ParameterName = "@AuditDay";
+            dayParameter.Value = day;
+            command.Parameters.Add(dayParameter);
+
+            var nextDayParameter = command.CreateParameter();
+            nextDayParameter.ParameterName = "@AuditNextDay";
+            nextDayParameter.Value = nextDay;
+            command.Parameters.Add(nextDayParameter);
 
             command.CommandText = $"""
                 IF OBJECT_ID(N'dbo.TableOperationLogs', N'U') IS NOT NULL
@@ -363,8 +389,12 @@ public sealed class OrderAuditController : ControllerBase
                     LEFT JOIN dbo.DiningTables targetTable
                         ON targetTable.TableId = l.TargetTableId
                     WHERE
-                        l.SourceOrderId IN ({parameterNames})
-                        OR l.TargetOrderId IN ({parameterNames})
+                        l.CreatedAt >= @AuditDay
+                        AND l.CreatedAt < @AuditNextDay
+                        AND (
+                            l.SourceOrderId IN ({parameterNames})
+                            OR l.TargetOrderId IN ({parameterNames})
+                        )
                     ORDER BY l.CreatedAt
                 END
                 """;
