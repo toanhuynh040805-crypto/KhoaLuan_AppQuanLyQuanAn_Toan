@@ -244,24 +244,99 @@ public class CustomersController : ControllerBase
         return Ok(new { Id = id, WebAccountActive = isActive });
     }
 
-    // Chỉ cho xóa khi khách CHƯA có đơn hàng/lịch sử điểm nào (tránh mất dấu vết
-    // dữ liệu đã phát sinh giao dịch thật) - đúng nguyên tắc DeleteBehavior.Restrict
-    // đang áp dụng chung toàn hệ thống.
+    // Chỉ cho xóa khách chưa phát sinh dữ liệu nghiệp vụ cần giữ lịch sử.
+    // CustomerAccounts/CustomerRefreshTokens không map EF và là dữ liệu xác thực,
+    // vì vậy với khách test chưa có giao dịch có thể dọn các bản ghi này trước khi
+    // xóa Customers. Không dùng ON DELETE CASCADE cho dữ liệu nghiệp vụ để tránh
+    // làm mất lịch sử Order/Reservation/điểm/đánh giá.
     [HttpDelete("{id}")]
     [Authorize(Roles = "QuanLy,ThuNgan")]
     public async Task<IActionResult> Delete(int id)
     {
         var customer = await _db.Customers.FindAsync(id);
-        if (customer is null) return NotFound();
+        if (customer is null)
+            return NotFound(new { message = "Không tìm thấy khách hàng." });
 
         var hasOrders = await _db.Orders.AnyAsync(o => o.CustomerId == id);
-        var hasHistory = await _db.LoyaltyPointHistories.AnyAsync(h => h.CustomerId == id);
-        if (hasOrders || hasHistory)
-            return BadRequest(new { message = "Khách hàng đã có giao dịch/lịch sử điểm, không thể xóa" });
+        var hasLoyaltyHistory = await _db.LoyaltyPointHistories.AnyAsync(h => h.CustomerId == id);
 
-        _db.Customers.Remove(customer);
-        await _db.SaveChangesAsync();
-        return Ok();
+        var reservationCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Reservations
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var orderReviewCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.OrderReviews
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var feedbackCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Feedbacks
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var voucherCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Vouchers
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var blockingReasons = new List<string>();
+        if (hasOrders) blockingReasons.Add("đơn hàng");
+        if (hasLoyaltyHistory) blockingReasons.Add("lịch sử điểm");
+        if (reservationCount > 0) blockingReasons.Add("đặt bàn");
+        if (orderReviewCount > 0) blockingReasons.Add("đánh giá đơn hàng");
+        if (feedbackCount > 0) blockingReasons.Add("phản hồi/đánh giá");
+        if (voucherCount > 0) blockingReasons.Add("voucher");
+
+        if (blockingReasons.Count > 0)
+        {
+            return BadRequest(new
+            {
+                message = $"Khách hàng đã có dữ liệu nghiệp vụ ({string.Join(", ", blockingReasons)}), không thể xóa. Hãy khóa tài khoản web nếu không muốn khách tiếp tục đăng nhập."
+            });
+        }
+
+        await using var transaction = await _db.Database.BeginTransactionAsync();
+        try
+        {
+            // Xóa token trước vì CustomerRefreshTokens tham chiếu trực tiếp Customers.
+            await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM dbo.CustomerRefreshTokens
+                WHERE CustomerId = {id}
+                """);
+
+            // Notification là dữ liệu phụ theo khách, không phải lịch sử giao dịch.
+            await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM dbo.Notifications
+                WHERE CustomerId = {id}
+                """);
+
+            // Tài khoản web phải được xóa trước Customers vì FK_CustomerAccounts_Customers
+            // không cấu hình ON DELETE CASCADE.
+            await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                DELETE FROM dbo.CustomerAccounts
+                WHERE CustomerId = {id}
+                """);
+
+            _db.Customers.Remove(customer);
+            await _db.SaveChangesAsync();
+            await transaction.CommitAsync();
+
+            return Ok(new
+            {
+                Id = id,
+                message = "Đã xóa khách hàng và dữ liệu tài khoản web liên quan."
+            });
+        }
+        catch
+        {
+            await transaction.RollbackAsync();
+            throw;
+        }
     }
 
     // POST /api/customers/{id}/adjust-points -> Quản lý cộng/trừ điểm thủ công
