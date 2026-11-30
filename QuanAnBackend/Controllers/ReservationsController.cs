@@ -207,6 +207,7 @@ public class ReservationsController : ControllerBase
         var ids = await _db.Tables
             .AsNoTracking()
             .Where(candidate =>
+                candidate.IsActive &&
                 candidate.AreaId == table.AreaId &&
                 candidate.TableName.Trim().ToUpper() == normalizedName)
             .Select(candidate => candidate.TableId)
@@ -432,7 +433,10 @@ public class ReservationsController : ControllerBase
         var requestedEnd = targetTime.AddMinutes(durationMinutes);
         var isUpcoming = targetTime <= DateTime.Now.Add(UpcomingThreshold);
 
-        var query = _db.Tables.Include(t => t.Area).AsNoTracking();
+        var query = _db.Tables
+            .Include(t => t.Area)
+            .AsNoTracking()
+            .Where(t => t.IsActive);
         if (areaId.HasValue && areaId.Value > 0)
         {
             query = query.Where(t => t.AreaId == areaId.Value);
@@ -534,7 +538,8 @@ public class ReservationsController : ControllerBase
             await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
 
         var table = await _db.Tables.FindAsync(request.TableId);
-        if (table is null) return BadRequest(new { message = "Bàn không tồn tại" });
+        if (table is null || !table.IsActive)
+            return BadRequest(new { message = "Bàn không tồn tại hoặc đã ngừng sử dụng" });
 
         if (request.NumberOfGuests > table.Capacity)
             return BadRequest(new { message = $"Bàn chỉ chứa tối đa {table.Capacity} khách" });
@@ -672,7 +677,7 @@ public class ReservationsController : ControllerBase
             await _db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
 
         var tables = await _db.Tables
-            .Where(t => ids.Contains(t.TableId))
+            .Where(t => t.IsActive && ids.Contains(t.TableId))
             .ToListAsync();
         if (tables.Count != ids.Count)
             return BadRequest(new { message = "Có bàn không tồn tại" });
