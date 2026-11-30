@@ -91,6 +91,12 @@ public class MobileOperationsController : ControllerBase
     public async Task<IActionResult> GetOrderLog(int tableId, [FromQuery] int take = 150)
     {
         take = Math.Clamp(take, 1, 300);
+
+        // "Nhật ký bàn" trong chi tiết bàn chỉ phản ánh hoạt động của ngày hiện tại.
+        // Không lấy order gần nhất của ngày trước và không kéo thao tác bàn cũ sang hôm nay.
+        var day = DateTime.Today;
+        var nextDay = day.AddDays(1);
+
         var connection = _db.Database.GetDbConnection();
         var shouldClose = connection.State != ConnectionState.Open;
         if (shouldClose) await connection.OpenAsync();
@@ -104,10 +110,14 @@ public class MobileOperationsController : ControllerBase
                     SELECT TOP 1 o.OrderId
                     FROM Orders o
                     LEFT JOIN OrderTables ot ON ot.OrderId = o.OrderId
-                    WHERE o.TableId = @TableId OR ot.TableId = @TableId
+                    WHERE (o.TableId = @TableId OR ot.TableId = @TableId)
+                      AND o.OrderTime >= @Day
+                      AND o.OrderTime < @NextDay
                     ORDER BY o.OrderTime DESC, o.OrderId DESC;
                     """;
                 AddParameter(orderCommand, "@TableId", tableId);
+                AddParameter(orderCommand, "@Day", day);
+                AddParameter(orderCommand, "@NextDay", nextDay);
                 var value = await orderCommand.ExecuteScalarAsync();
                 if (value is not null && value != DBNull.Value)
                     orderId = Convert.ToInt32(value);
@@ -140,10 +150,14 @@ public class MobileOperationsController : ControllerBase
                     LEFT JOIN MenuItems mi ON mi.MenuItemId = oi.MenuItemId
                     LEFT JOIN Users u ON u.UserId = h.ChangedBy
                     WHERE oi.OrderId = @OrderId
+                      AND h.ChangedAt >= @Day
+                      AND h.ChangedAt < @NextDay
                     ORDER BY h.ChangedAt DESC, h.HistoryId DESC;
                     """;
                 AddParameter(command, "@Take", take);
                 AddParameter(command, "@OrderId", orderId.Value);
+                AddParameter(command, "@Day", day);
+                AddParameter(command, "@NextDay", nextDay);
 
                 await using var reader = await command.ExecuteReaderAsync();
                 while (await reader.ReadAsync())
@@ -179,15 +193,21 @@ public class MobileOperationsController : ControllerBase
                             Details,
                             CreatedAt
                         FROM dbo.TableOperationLogs
-                        WHERE SourceTableId = @TableId
-                           OR TargetTableId = @TableId
-                           OR RelatedTableIds LIKE
-                              N'%,' + CONVERT(nvarchar(20), @TableId) + N',%'
+                        WHERE CreatedAt >= @Day
+                          AND CreatedAt < @NextDay
+                          AND (
+                              SourceTableId = @TableId
+                              OR TargetTableId = @TableId
+                              OR RelatedTableIds LIKE
+                                 N'%,' + CONVERT(nvarchar(20), @TableId) + N',%'
+                          )
                         ORDER BY CreatedAt DESC, OperationLogId DESC;
                     END
                     """;
                 AddParameter(operationCommand, "@Take", take);
                 AddParameter(operationCommand, "@TableId", tableId);
+                AddParameter(operationCommand, "@Day", day);
+                AddParameter(operationCommand, "@NextDay", nextDay);
 
                 await using var operationReader =
                     await operationCommand.ExecuteReaderAsync();
@@ -241,7 +261,13 @@ public class MobileOperationsController : ControllerBase
                 .Take(take)
                 .ToList();
 
-            return Ok(new { tableId, orderId, events = timeline });
+            return Ok(new
+            {
+                tableId,
+                date = day,
+                orderId,
+                events = timeline
+            });
         }
         finally
         {
