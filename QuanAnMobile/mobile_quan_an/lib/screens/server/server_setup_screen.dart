@@ -33,7 +33,7 @@ class _ServerSetupScreenState
 
   bool _working = false;
   String _status =
-      'Nhập IPv4 của máy đang chạy Backend hoặc dùng tự tìm.';
+      'Điện thoại phải cùng Wi-Fi/LAN với máy chạy Backend. Có thể dùng tự tìm.';
 
   @override
   void initState() {
@@ -86,7 +86,7 @@ class _ServerSetupScreenState
       setState(() {
         _working = false;
         _status =
-            'Không tự tìm thấy Backend. Hãy xem IPv4 trên máy chủ bằng ipconfig rồi nhập bên dưới.';
+            'Không tự tìm thấy Backend trong Wi-Fi hiện tại. Hãy kết nối điện thoại đúng Wi-Fi của máy chủ rồi thử lại.';
       });
       return;
     }
@@ -110,6 +110,19 @@ class _ServerSetupScreenState
       setState(() {
         _status =
             'Địa chỉ không hợp lệ. Ví dụ: 192.168.1.10 hoặc 192.168.1.10:5000';
+      });
+      return;
+    }
+
+    final bool sameWifi =
+        await _service.isOnSameWifiNetwork(target);
+
+    if (!mounted) return;
+
+    if (!sameWifi) {
+      setState(() {
+        _status =
+            'Bị chặn: điện thoại chưa kết nối đúng Wi-Fi/LAN với máy chủ ${target.authority}.';
       });
       return;
     }
@@ -187,7 +200,7 @@ class _ServerSetupScreenState
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    'APK không còn khóa cứng IP. Chỉ cần điện thoại và máy chạy Backend cùng mạng Wi-Fi/LAN.',
+                    'APK không khóa cứng IP, nhưng chỉ cho phép đăng nhập và thao tác khi điện thoại ở đúng Wi-Fi/LAN với máy chạy Backend.',
                     style: TextStyle(
                       color: Colors.grey.shade700,
                       height: 1.4,
