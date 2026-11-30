@@ -47,6 +47,7 @@ public class MobileDiningController : ControllerBase
     {
         var tables = await _db.Tables
             .AsNoTracking()
+            .Where(table => table.IsActive)
             .Include(table => table.Area)
             .OrderBy(table => table.Area != null ? table.Area.AreaName : "")
             .ThenBy(table => table.TableName)
@@ -416,7 +417,7 @@ public class MobileDiningController : ControllerBase
 
         var table = await _db.Tables
             .AsNoTracking()
-            .Where(t => t.TableId == id)
+            .Where(t => t.TableId == id && t.IsActive)
             .Select(t => new
             {
                 t.TableId,
@@ -612,6 +613,7 @@ public class MobileDiningController : ControllerBase
                 SELECT TOP 1 t.TableId
                 FROM DiningTables t WITH (UPDLOCK, ROWLOCK)
                 WHERE t.AreaId = @AreaId
+                  AND t.IsActive = 1
                   AND t.Status = N'Trong'
                   AND NOT EXISTS (
                       SELECT 1
