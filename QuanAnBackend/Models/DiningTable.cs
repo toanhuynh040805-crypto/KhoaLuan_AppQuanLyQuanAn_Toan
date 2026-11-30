@@ -28,5 +28,9 @@ public class DiningTable
     public TableType TableType { get; set; } = TableType.Thuong;
     public TableStatus Status { get; set; } = TableStatus.Trong;
 
+    // Xóa bàn theo kiểu soft-delete để không làm gãy lịch sử Order/Reservation.
+    // Bàn IsActive=false không còn xuất hiện trong các luồng vận hành mới.
+    public bool IsActive { get; set; } = true;
+
     public ICollection<Order> Orders { get; set; } = new List<Order>();
 }
