@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -114,13 +116,28 @@ class LocationService {
       );
     }
 
-    final Position position =
-        await Geolocator.getCurrentPosition(
-      locationSettings: const LocationSettings(
-        accuracy: LocationAccuracy.high,
-        timeLimit: Duration(seconds: 12),
-      ),
-    );
+    Position position;
+    try {
+      position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          // 12 giây quá ngắn với một số máy Android khi GPS vừa bật,
+          // đang ở trong nhà hoặc Google Location Accuracy chưa ổn định.
+          timeLimit: Duration(seconds: 30),
+        ),
+      );
+    } on TimeoutException {
+      return const LocationCheckResult(
+        isConfigured: false,
+        serviceEnabled: true,
+        permissionGranted: true,
+        isInside: false,
+        message:
+            'GPS chưa xác định được vị trí trong 30 giây. '
+            'Hãy bật Vị trí chính xác/Google Location Accuracy, '
+            'đứng gần cửa sổ hoặc nơi thoáng rồi thử lại.',
+      );
+    }
 
     if (position.isMocked) {
       return LocationCheckResult(
