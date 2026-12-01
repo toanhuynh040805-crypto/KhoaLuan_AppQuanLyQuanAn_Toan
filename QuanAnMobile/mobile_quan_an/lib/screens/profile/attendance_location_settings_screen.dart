@@ -143,8 +143,7 @@ class _AttendanceLocationSettingsScreenState
           result.longitude == null) {
         TopMessage.show(
           context,
-          message:
-              'Không thể lấy tọa độ hiện tại. Hãy thử lại.',
+          message: result.message,
           type: TopMessageType.error,
         );
         return;
@@ -184,13 +183,13 @@ class _AttendanceLocationSettingsScreenState
             'Đã lấy GPS thật từ thiết bị. Bấm Lưu vị trí quán để áp dụng.',
         type: TopMessageType.success,
       );
-    } catch (_) {
+    } catch (error) {
       if (!mounted) return;
 
       TopMessage.show(
         context,
         message:
-            'Không thể lấy vị trí hiện tại. Hãy kiểm tra GPS và thử lại.',
+            'Android không trả được vị trí GPS: $error',
         type: TopMessageType.error,
       );
     } finally {
