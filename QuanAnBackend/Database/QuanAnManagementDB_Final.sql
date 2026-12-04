@@ -83,6 +83,7 @@ CREATE TABLE DiningTables (
     Capacity        INT NOT NULL DEFAULT 4,
     TableType       NVARCHAR(20) NOT NULL DEFAULT N'Thuong', -- Thuong, VIP (phòng riêng tư)
     Status          NVARCHAR(20) NOT NULL DEFAULT N'Trong', -- Trong, DangPhucVu, DaDat, DangDonDep
+    IsActive        BIT NOT NULL DEFAULT 1,                -- 1: đang sử dụng; 0: đã xóa mềm
     CONSTRAINT FK_Tables_Areas FOREIGN KEY (AreaId) REFERENCES Areas(AreaId)
 );
 

@@ -35,7 +35,25 @@ public class CategoriesController : ControllerBase
         if (string.IsNullOrWhiteSpace(request.Name))
             return BadRequest(new { message = "Vui lòng nhập tên loại món" });
 
-        var category = new Category { CategoryName = request.Name.Trim(), CategoryType = request.Type };
+        var categoryName = request.Name.Trim();
+
+        var duplicate = await _db.Categories
+            .AsNoTracking()
+            .AnyAsync(c => c.CategoryName.Trim() == categoryName);
+
+        if (duplicate)
+        {
+            return Conflict(new
+            {
+                message = $"Đã tồn tại loại món \"{categoryName}\"."
+            });
+        }
+
+        var category = new Category
+        {
+            CategoryName = categoryName,
+            CategoryType = request.Type
+        };
         _db.Categories.Add(category);
         await _db.SaveChangesAsync();
         return Ok(new { Id = category.CategoryId, Name = category.CategoryName, Type = category.CategoryType });
@@ -51,7 +69,23 @@ public class CategoriesController : ControllerBase
         var category = await _db.Categories.FindAsync(id);
         if (category is null) return NotFound();
 
-        category.CategoryName = request.Name.Trim();
+        var categoryName = request.Name.Trim();
+
+        var duplicate = await _db.Categories
+            .AsNoTracking()
+            .AnyAsync(c =>
+                c.CategoryId != id &&
+                c.CategoryName.Trim() == categoryName);
+
+        if (duplicate)
+        {
+            return Conflict(new
+            {
+                message = $"Đã tồn tại loại món \"{categoryName}\"."
+            });
+        }
+
+        category.CategoryName = categoryName;
         category.CategoryType = request.Type;
         await _db.SaveChangesAsync();
         return Ok(new { Id = category.CategoryId, Name = category.CategoryName, Type = category.CategoryType });
@@ -61,10 +95,48 @@ public class CategoriesController : ControllerBase
     [Authorize(Roles = "QuanLy")]
     public async Task<IActionResult> Delete(int id)
     {
-        var category = await _db.Categories.Include(c => c.MenuItems).FirstOrDefaultAsync(c => c.CategoryId == id);
-        if (category is null) return NotFound();
+        var category = await _db.Categories
+            .Include(c => c.MenuItems)
+            .FirstOrDefaultAsync(c => c.CategoryId == id);
+
+        if (category is null)
+            return NotFound(new { message = "Loại món không tồn tại" });
+
+        // DB cũ có thể có nhiều CategoryId cùng tên. Menu API gộp dữ liệu theo
+        // tên loại nên một tab trùng có thể nhìn "trống" dù bên dưới vẫn còn
+        // MenuItems. Khi xóa bản ghi trùng, chuyển toàn bộ món sang bản cùng tên
+        // còn lại để giữ nguyên MenuItemId và lịch sử OrderItems.
+        var duplicateTarget = await _db.Categories
+            .Where(c =>
+                c.CategoryId != id &&
+                c.CategoryName.Trim() == category.CategoryName.Trim())
+            .OrderBy(c => c.CategoryId)
+            .FirstOrDefaultAsync();
+
+        if (duplicateTarget is not null)
+        {
+            await using var transaction =
+                await _db.Database.BeginTransactionAsync();
+
+            foreach (var item in category.MenuItems)
+                item.CategoryId = duplicateTarget.CategoryId;
+
+            _db.Categories.Remove(category);
+            await _db.SaveChangesAsync();
+            await transaction.CommitAsync();
+
+            return NoContent();
+        }
+
         if (category.MenuItems.Any())
-            return BadRequest(new { message = "Loại món đang có món ăn/thức uống, không thể xóa" });
+        {
+            return BadRequest(new
+            {
+                message =
+                    $"Loại món vẫn còn {category.MenuItems.Count} món trong dữ liệu. " +
+                    "Hãy chuyển hoặc xóa các món trước khi xóa loại món."
+            });
+        }
 
         _db.Categories.Remove(category);
         await _db.SaveChangesAsync();

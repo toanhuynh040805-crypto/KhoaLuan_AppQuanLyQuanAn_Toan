@@ -244,24 +244,137 @@ public class CustomersController : ControllerBase
         return Ok(new { Id = id, WebAccountActive = isActive });
     }
 
-    // Chỉ cho xóa khi khách CHƯA có đơn hàng/lịch sử điểm nào (tránh mất dấu vết
-    // dữ liệu đã phát sinh giao dịch thật) - đúng nguyên tắc DeleteBehavior.Restrict
-    // đang áp dụng chung toàn hệ thống.
+    // Chỉ cho xóa khách chưa phát sinh dữ liệu nghiệp vụ cần giữ lịch sử.
+    // Dữ liệu xác thực web (CustomerAccounts/CustomerRefreshTokens) và Notification
+    // là dữ liệu phụ nên được dọn cùng khách test. NotificationDeliveryLog phải được
+    // dọn trước Notifications nếu đã từng ghi log gửi thông báo. Toàn bộ thao tác xóa
+    // chạy trong một transaction và một SQL batch, bảo đảm CustomerAccounts luôn bị
+    // xóa trước Customers để FK_CustomerAccounts_Customers không chặn DELETE.
     [HttpDelete("{id}")]
     [Authorize(Roles = "QuanLy,ThuNgan")]
     public async Task<IActionResult> Delete(int id)
     {
-        var customer = await _db.Customers.FindAsync(id);
-        if (customer is null) return NotFound();
+        var customerExists = await _db.Customers
+            .AsNoTracking()
+            .AnyAsync(customer => customer.CustomerId == id);
 
-        var hasOrders = await _db.Orders.AnyAsync(o => o.CustomerId == id);
-        var hasHistory = await _db.LoyaltyPointHistories.AnyAsync(h => h.CustomerId == id);
-        if (hasOrders || hasHistory)
-            return BadRequest(new { message = "Khách hàng đã có giao dịch/lịch sử điểm, không thể xóa" });
+        if (!customerExists)
+            return NotFound(new { message = "Không tìm thấy khách hàng." });
 
-        _db.Customers.Remove(customer);
-        await _db.SaveChangesAsync();
-        return Ok();
+        var hasOrders = await _db.Orders
+            .AsNoTracking()
+            .AnyAsync(order => order.CustomerId == id);
+        var hasLoyaltyHistory = await _db.LoyaltyPointHistories
+            .AsNoTracking()
+            .AnyAsync(history => history.CustomerId == id);
+
+        var reservationCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Reservations
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var orderReviewCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.OrderReviews
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var feedbackCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Feedbacks
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var voucherCount = await _db.Database.SqlQuery<int>($"""
+            SELECT COUNT(1) AS Value
+            FROM dbo.Vouchers
+            WHERE CustomerId = {id}
+            """).SingleAsync();
+
+        var blockingReasons = new List<string>();
+        if (hasOrders) blockingReasons.Add("đơn hàng");
+        if (hasLoyaltyHistory) blockingReasons.Add("lịch sử điểm");
+        if (reservationCount > 0) blockingReasons.Add("đặt bàn");
+        if (orderReviewCount > 0) blockingReasons.Add("đánh giá đơn hàng");
+        if (feedbackCount > 0) blockingReasons.Add("phản hồi/đánh giá");
+        if (voucherCount > 0) blockingReasons.Add("voucher");
+
+        if (blockingReasons.Count > 0)
+        {
+            return BadRequest(new
+            {
+                message = $"Khách hàng đã có dữ liệu nghiệp vụ ({string.Join(", ", blockingReasons)}), không thể xóa. Hãy khóa tài khoản web nếu không muốn khách tiếp tục đăng nhập."
+            });
+        }
+
+        await using var transaction =
+            await _db.Database.BeginTransactionAsync();
+
+        try
+        {
+            // Chạy cùng một SQL batch để thứ tự xóa không thể bị thay đổi bởi
+            // EF tracking/SaveChanges:
+            // refresh token -> delivery log -> notification -> web account -> customer.
+            await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                SET XACT_ABORT ON;
+
+                IF OBJECT_ID(N'dbo.CustomerRefreshTokens', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.CustomerRefreshTokens
+                    WHERE CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.NotificationDeliveryLog', N'U') IS NOT NULL
+                   AND OBJECT_ID(N'dbo.Notifications', N'U') IS NOT NULL
+                BEGIN
+                    DELETE deliveryLog
+                    FROM dbo.NotificationDeliveryLog AS deliveryLog
+                    INNER JOIN dbo.Notifications AS notification
+                        ON notification.NotificationId = deliveryLog.NotificationId
+                    WHERE notification.CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.Notifications', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.Notifications
+                    WHERE CustomerId = {id};
+                END;
+
+                IF OBJECT_ID(N'dbo.CustomerAccounts', N'U') IS NOT NULL
+                BEGIN
+                    DELETE FROM dbo.CustomerAccounts
+                    WHERE CustomerId = {id};
+
+                    IF EXISTS (
+                        SELECT 1
+                        FROM dbo.CustomerAccounts
+                        WHERE CustomerId = {id}
+                    )
+                    BEGIN
+                        THROW 51020,
+                            'Không thể dọn tài khoản web của khách hàng trước khi xóa.',
+                            1;
+                    END;
+                END;
+
+                DELETE FROM dbo.Customers
+                WHERE CustomerId = {id};
+                """);
+
+            await transaction.CommitAsync();
+
+            return Ok(new
+            {
+                Id = id,
+                message = "Đã xóa khách hàng và dữ liệu tài khoản web liên quan."
+            });
+        }
+        catch
+        {
+            await transaction.RollbackAsync();
+            throw;
+        }
     }
 
     // POST /api/customers/{id}/adjust-points -> Quản lý cộng/trừ điểm thủ công

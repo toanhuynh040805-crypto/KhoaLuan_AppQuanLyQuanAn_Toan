@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
 import 'api_config.dart';
+import 'server_connection_service.dart';
 
 class ApiException implements Exception {
   final String message;
@@ -23,6 +25,9 @@ class ApiException implements Exception {
 class ApiClient {
   ApiClient({http.Client? client}) : _client = client ?? http.Client();
 
+  static const ServerConnectionService _serverConnectionService =
+      ServerConnectionService();
+
   final http.Client _client;
   String? _accessToken;
 
@@ -34,6 +39,32 @@ class ApiClient {
   }
 
   void clearAccessToken() => _accessToken = null;
+
+  /// Bat buoc Mobile phai tiep tuc o cung Wi-Fi/LAN voi may Backend trong
+  /// SUOT phien su dung, khong chi luc cau hinh server/dang nhap.
+  ///
+  /// Moi request API deu di qua ham nay. Neu nhan vien chuyen sang 4G/5G
+  /// hoac Wi-Fi khac subnet voi Backend, thao tac se bi chan ngay tai client.
+  /// Android Emulator 10.0.2.2 van duoc ServerConnectionService xu ly nhu
+  /// truong hop dac biet de test tren may dev.
+  Future<void> ensureNetworkAccess() async {
+    final ServerTarget target = ServerTarget(
+      host: ApiConfig.serverHost,
+      port: ApiConfig.serverPort,
+    );
+
+    final bool sameWifi =
+        await _serverConnectionService.isOnSameWifiNetwork(target);
+
+    if (!sameWifi) {
+      throw ApiException(
+        message:
+            'Đã mất kết nối Wi-Fi/LAN của quán. Hãy kết nối lại đúng mạng với máy chủ '
+            '${target.authority} rồi thử lại.',
+        isNetworkError: true,
+      );
+    }
+  }
 
   Map<String, String> get _headers {
     final Map<String, String> headers = {
@@ -80,6 +111,51 @@ class ApiClient {
   Future<dynamic> delete(String endpoint) =>
       _execute(() => _client.delete(_uri(endpoint), headers: _headers));
 
+  Future<Uint8List> getBytes(String urlOrEndpoint) async {
+    await ensureNetworkAccess();
+
+    final Uri parsed = Uri.parse(urlOrEndpoint);
+    final Uri uri = parsed.hasScheme ? parsed : _uri(urlOrEndpoint);
+
+    final Map<String, String> headers = Map<String, String>.from(_headers)
+      ..['Accept'] = 'image/png,image/*';
+
+    try {
+      final http.Response response = await _client
+          .get(uri, headers: headers)
+          .timeout(ApiConfig.receiveTimeout);
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        _handleResponse(response);
+      }
+
+      if (response.bodyBytes.isEmpty) {
+        throw const ApiException(
+          message: 'Máy chủ không trả về dữ liệu ảnh QR',
+        );
+      }
+
+      return response.bodyBytes;
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException(
+        message: 'Tải mã QR quá thời gian chờ',
+        isNetworkError: true,
+      );
+    } on http.ClientException {
+      throw const ApiException(
+        message: 'Không thể kết nối đến máy chủ để tải mã QR',
+        isNetworkError: true,
+      );
+    } catch (_) {
+      throw const ApiException(
+        message: 'Không thể tải mã QR',
+        isNetworkError: true,
+      );
+    }
+  }
+
   Uri _uri(String endpoint) {
     final String normalizedEndpoint = endpoint.startsWith('/')
         ? endpoint
@@ -89,6 +165,8 @@ class ApiClient {
 
   Future<dynamic> _execute(Future<http.Response> Function() request) async {
     try {
+      await ensureNetworkAccess();
+
       final http.Response response = await request().timeout(
         ApiConfig.receiveTimeout,
       );
